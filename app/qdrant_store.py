@@ -98,7 +98,7 @@ class QdrantStore:
                 or vectors["dense"].distance != models.Distance.COSINE
                 or "sparse" not in sparse or sparse["sparse"].modifier != models.Modifier.IDF):
             raise ValueError(f"Incompatible Qdrant schema for {name}; use a new schema version")
-        for field in ("tweet_id", "content_hash", "annotation_id"):
+        for field in ("tweet_id", "content_hash", "annotation_id", "overview_id"):
             await self.call(lambda field=field: client.create_payload_index(
                 name, field_name=field, field_schema=models.PayloadSchemaType.KEYWORD, wait=True,
             ))
