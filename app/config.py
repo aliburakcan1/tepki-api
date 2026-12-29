@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     # MongoDB Collections (identical names in every environment)
     mongo_tweet_collection: str = "tweet"
     mongo_annotation_collection: str = "annotation"
-    mongo_overview_collection: str = "overview"
 
     # Qdrant Cloud Inference. Each environment owns its own served alias
     # (tepki-videos-<env>) and keeps it in sync with its own database.

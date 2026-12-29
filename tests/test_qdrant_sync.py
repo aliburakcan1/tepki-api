@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from app.config import settings
 from app.qdrant_store import qdrant_store
 from app.qdrant_sync import MassDeletionRefused, QdrantSync, SchemaMismatch
-from app.search_text import content_hash, point_id
+from app.search_text import point_id
 
 ALIAS = settings.qdrant_collection
 VERSIONED = settings.qdrant_versioned_collection
@@ -349,53 +349,10 @@ def test_deleted_annotation_resolves_tweet_through_annotation_id(monkeypatch, wr
         client = SimpleNamespace(scroll=AsyncMock(return_value=(
             [models.Record(id=point_id("5"), payload={"tweet_id": "5"})], None)))
         monkeypatch.setattr(qdrant_store, "client", client)
-        assert await writer._tweet_ids_for_documents({"a1"}) == {"5"}
-        conditions = client.scroll.call_args.kwargs["scroll_filter"].should
-        assert [(c.key, c.match.any) for c in conditions] == [("annotation_id", ["a1"]), ("overview_id", ["a1"])]
+        assert await writer._tweet_ids_for_annotations({"a1"}) == {"5"}
+        condition = client.scroll.call_args.kwargs["scroll_filter"].must[0]
+        assert condition.key == "annotation_id" and condition.match.any == ["a1"]
     asyncio.run(run())
-
-
-def test_overview_text_is_embedded_after_annotation_text(writer):
-    plain = {"title": "Title"}
-    joined = {"title": "Title", "_overview": [{"_id": "o1", "transcript": "Merhaba  dünya", "summary": "Özet"}]}
-    points, _ = writer._plan({"1": joined}, {"1": writer._payload("1", plain)})
-    assert points[0].vector["dense"].text == "passage: Title Özet Merhaba dünya"
-    assert points[0].vector["sparse"].text == "Title Özet Merhaba dünya"
-    assert points[0].payload["overview_id"] == "o1"
-    assert writer._plan({"1": joined}, {"1": writer._payload("1", joined)}) == ([], [])
-    # Videos without an overview keep their hash, so the rollout does not re-embed them.
-    assert writer._payload("1", plain)["content_hash"] == content_hash("Title", settings.qdrant_schema_version)
-
-
-@pytest.mark.parametrize(("overview", "expected"), [
-    ({"summary": "Özet", "transcript": ""}, "Title Özet"),
-    ({"summary": "", "transcript": "Söz"}, "Title Söz"),
-    ({"summary": None, "transcript": "Söz"}, "Title Söz"),
-    ({"transcript": "Söz"}, "Title Söz"),
-    ({"summary": "  \n ", "transcript": "-"}, "Title"),
-    ({"summary": "", "transcript": ""}, "Title"),
-    ({}, "Title"),
-    ({"summary": " ", "transcript": "[Müzik] [telif hakkı nedeniyle atlandı]"}, "Title"),
-    ({"summary": " ", "transcript": "..."}, "Title"),
-    ({"transcript": "[Gülme] Gel buraya"}, "Title Gel buraya"),
-])
-def test_missing_or_blank_overview_fields_are_skipped(writer, overview, expected):
-    source = {"title": "Title", "_overview": [{"_id": "o1", **overview}]}
-    assert writer._payload("1", source)["search_text"] == expected
-    # A blank overview must not cause a re-embed.
-    points, _ = writer._plan({"1": source}, {"1": writer._payload("1", {"title": "Title"})})
-    assert bool(points) == (expected != "Title")
-
-
-def test_overview_source_and_events_are_wired():
-    sync, overview = QdrantSync(), settings.mongo_overview_collection
-    clause = sync._change_pipeline()[0]["$match"]["$or"][-1]
-    assert clause["ns.coll"] == overview and "delete" in clause["operationType"]["$in"]
-    lookups = [stage["$lookup"]["from"] for stage in sync._active_pipeline(["1"]) if "$lookup" in stage]
-    assert lookups == [settings.mongo_tweet_collection, overview]
-    ids = sync._ids_from_change
-    assert ids({"ns": {"coll": overview}, "fullDocument": {"tweet_id": "7"}}) == ({"7"}, set())
-    assert ids({"ns": {"coll": overview}, "documentKey": {"_id": "o1"}}) == (set(), {"o1"})
 
 
 class FakeStream:

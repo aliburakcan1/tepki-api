@@ -19,7 +19,7 @@ from qdrant_client import models
 
 from app.config import settings
 from app.qdrant_store import qdrant_store
-from app.search_text import OVERVIEW_FIELDS, TEXT_FIELDS, content_hash, point_id, prepare_search_text
+from app.search_text import TEXT_FIELDS, content_hash, point_id, prepare_search_text
 from app.search_filters import FILTER_FIELDS, filter_payload
 
 logger = logging.getLogger(__name__)
@@ -184,11 +184,6 @@ class QdrantSync:
             }},
             {"$match": {"_active_tweet": {"$elemMatch": {"is_deleted": {"$ne": True}}}}},
             {"$unset": "_active_tweet"},
-            {"$lookup": {
-                "from": settings.mongo_overview_collection,
-                "localField": "tweet_id", "foreignField": "tweet_id", "as": "_overview",
-                "pipeline": [{"$project": {field: 1 for field in OVERVIEW_FIELDS}}, {"$limit": 1}],
-            }},
         ]
         if ids is None:
             pipeline.insert(0, {"$sort": {"_id": 1}})
@@ -209,7 +204,8 @@ class QdrantSync:
             if tweet_id in seen_ids:
                 continue
             seen_ids.add(tweet_id)
-            if not self._search_text(annotation):
+            text = prepare_search_text(annotation)
+            if not text:
                 continue
             batch[tweet_id] = annotation
             if len(batch) >= settings.qdrant_batch_size:
@@ -236,17 +232,8 @@ class QdrantSync:
                 f"QDRANT_SYNC_ENABLED=false: APP_ENV={settings.app_env} does not write {settings.qdrant_collection}"
             )
 
-    @staticmethod
-    def _overview(annotation: Dict[str, Any]) -> Dict[str, Any]:
-        joined = annotation.get("_overview")
-        return joined[0] if joined else {}
-
-    @classmethod
-    def _search_text(cls, annotation: Dict[str, Any]) -> str:
-        return prepare_search_text(annotation, cls._overview(annotation))
-
     def _payload(self, tweet_id: str, annotation: Dict[str, Any]) -> Dict[str, Any]:
-        text = self._search_text(annotation)
+        text = prepare_search_text(annotation)
         payload = {
             "tweet_id": tweet_id, "search_text": text, "is_deleted": False,
             "content_hash": content_hash(text, settings.qdrant_schema_version),
@@ -255,9 +242,6 @@ class QdrantSync:
         payload.update(filter_payload(annotation))
         if annotation.get("_id") is not None:
             payload["annotation_id"] = str(annotation["_id"])
-        overview_id = self._overview(annotation).get("_id")
-        if overview_id is not None:
-            payload["overview_id"] = str(overview_id)
         return payload
 
     def _plan(
@@ -269,10 +253,10 @@ class QdrantSync:
             payload = self._payload(tid, annotation)
             current = existing.get(tid)
             if not force and current and current.get("content_hash") == payload["content_hash"]:
-                updates = {
-                    key: payload[key] for key in ("annotation_id", "overview_id")
-                    if payload.get(key) and current.get(key) != payload[key]
-                }
+                annotation_id = payload.get("annotation_id")
+                updates = {}
+                if annotation_id and current.get("annotation_id") != annotation_id:
+                    updates["annotation_id"] = annotation_id
                 updates.update({
                     key: value for key, value in filter_payload(annotation).items()
                     if current.get(key) != value
@@ -312,7 +296,7 @@ class QdrantSync:
             return {}
         records = await qdrant_store.call(lambda: qdrant_store.get_client().retrieve(
             collection, ids=list(by_point),
-            with_payload=["content_hash", "annotation_id", "overview_id", "is_deleted", "filter_schema_version",
+            with_payload=["content_hash", "annotation_id", "is_deleted", "filter_schema_version",
                           *[f"filter_{field}" for field in FILTER_FIELDS]], with_vectors=False,
         ))
         return {
@@ -359,17 +343,16 @@ class QdrantSync:
                 await self._delete_points(collection, [point_id(tid) for tid in gone])
         return {"upserted": upserted, "removed": len(gone)}
 
-    async def _tweet_ids_for_documents(self, document_ids: Set[str]) -> Set[str]:
-        """Resolve hard-deleted annotation/overview documents through their indexed IDs."""
-        if not document_ids:
+    async def _tweet_ids_for_annotations(self, annotation_ids: Set[str]) -> Set[str]:
+        if not annotation_ids:
             return set()
         collection = self._served_collection()
         records, _ = await qdrant_store.call(lambda: qdrant_store.get_client().scroll(
             collection,
-            scroll_filter=models.Filter(should=[models.FieldCondition(
-                key=key, match=models.MatchAny(any=sorted(document_ids)),
-            ) for key in ("annotation_id", "overview_id")]),
-            limit=len(document_ids) * 2 + 10, with_payload=["tweet_id"], with_vectors=False,
+            scroll_filter=models.Filter(must=[models.FieldCondition(
+                key="annotation_id", match=models.MatchAny(any=sorted(annotation_ids)),
+            )]),
+            limit=len(annotation_ids) * 2 + 10, with_payload=["tweet_id"], with_vectors=False,
         ))
         return {
             str(record.payload["tweet_id"]) for record in records
@@ -442,7 +425,7 @@ class QdrantSync:
             await self._maybe_renew()
             records, offset = await qdrant_store.call(lambda offset=offset: client.scroll(
                 collection, offset=offset, limit=SCROLL_PAGE_SIZE,
-                with_payload=["tweet_id", "content_hash", "annotation_id", "overview_id", "filter_schema_version",
+                with_payload=["tweet_id", "content_hash", "annotation_id", "filter_schema_version",
                               *[f"filter_{field}" for field in FILTER_FIELDS]], with_vectors=False,
             ))
             for record in records:
@@ -488,11 +471,8 @@ class QdrantSync:
         upserted = 0
         annotated = 0
         payload_backfilled = 0
-        overviews = 0
 
         async def process(batch):
-            nonlocal overviews
-            overviews += sum(bool(self._overview(annotation)) for annotation in batch.values())
             existing = {tid: snapshot[tid] for tid in batch if tid in snapshot}
             points, payload_updates = self._plan(batch, existing, force)
             await self._apply(collection, points, payload_updates)
@@ -555,7 +535,7 @@ class QdrantSync:
         result = {
             "expected": len(expected), "indexed": count.count, "mismatched": mismatched,
             "upserted": upserted, "annotation_id_backfilled": annotated, "deleted": len(stale),
-            "payload_backfilled": payload_backfilled, "with_overview": overviews,
+            "payload_backfilled": payload_backfilled,
             "target": collection, "published_alias": publish,
         }
         if mismatched or count.count != len(expected):
@@ -645,7 +625,6 @@ class QdrantSync:
 
     def _change_pipeline(self):
         annotation, tweet = settings.mongo_annotation_collection, settings.mongo_tweet_collection
-        overview = settings.mongo_overview_collection
         return [{"$match": {"$or": [
             {"ns.coll": annotation, "operationType": {"$in": ["insert", "update", "replace", "delete"]}},
             {"ns.coll": tweet, "operationType": {"$in": ["insert", "replace", "delete"]}},
@@ -653,7 +632,6 @@ class QdrantSync:
                 {"updateDescription.updatedFields.is_deleted": {"$exists": True}},
                 {"updateDescription.removedFields": "is_deleted"},
             ]},
-            {"ns.coll": overview, "operationType": {"$in": ["insert", "update", "replace", "delete"]}},
         ]}}]
 
     def _watch(self, token):
@@ -664,11 +642,11 @@ class QdrantSync:
 
     @staticmethod
     def _ids_from_change(change: Dict[str, Any]) -> Tuple[Set[str], Set[str]]:
-        """Return (tweet IDs to sync, document IDs whose tweet must be looked up in Qdrant)."""
+        """Return (tweet IDs to sync, annotation IDs whose tweet must be looked up in Qdrant)."""
         collection = (change.get("ns") or {}).get("coll")
         document = change.get("fullDocument") or {}
         key = (change.get("documentKey") or {}).get("_id")
-        if collection in (settings.mongo_annotation_collection, settings.mongo_overview_collection):
+        if collection == settings.mongo_annotation_collection:
             if document.get("tweet_id"):
                 return {str(document["tweet_id"])}, set()
             if key is not None:
@@ -682,8 +660,8 @@ class QdrantSync:
         await qdrant_store.refresh_ready()
         self._served_collection()
 
-    async def _flush(self, tweet_ids: Set[str], document_ids: Set[str]):
-        ids = set(tweet_ids) | await self._tweet_ids_for_documents(document_ids)
+    async def _flush(self, tweet_ids: Set[str], annotation_ids: Set[str]):
+        ids = set(tweet_ids) | await self._tweet_ids_for_annotations(annotation_ids)
         result = await self.sync_tweet_ids(ids)
         self.events_synced += len(ids)
         self.last_event_sync_at = time.time()

@@ -1,8 +1,7 @@
 import hashlib
 import json
-import re
 import unicodedata
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from uuid import NAMESPACE_URL, uuid5
 
 
@@ -15,25 +14,10 @@ TEXT_FIELDS = (
 )
 
 
-# Appended after the annotation, summary first: E5 truncates its input at 512 tokens.
-OVERVIEW_FIELDS = ("summary", "transcript")
-# Transcription notes such as "[Müzik]" or "[telif hakkı nedeniyle atlandı]" are not speech.
-_TRANSCRIPT_MARKER = re.compile(r"\[[^\]]*\]")
-
-
-def _spoken_text(transcript: Any) -> str:
-    if not isinstance(transcript, str):
-        return ""
-    text = _TRANSCRIPT_MARKER.sub(" ", transcript)
-    return text if any(char.isalnum() for char in text) else ""
-
-
-def prepare_search_text(annotation: Dict[str, Any], overview: Optional[Dict[str, Any]] = None) -> str:
+def prepare_search_text(annotation: Dict[str, Any]) -> str:
     parts = []
-    values = [annotation.get(field) for field in TEXT_FIELDS]
-    overview = overview or {}
-    values += [overview.get("summary"), _spoken_text(overview.get("transcript"))]
-    for value in values:
+    for field in TEXT_FIELDS:
+        value = annotation.get(field)
         for item in value if isinstance(value, list) else [value]:
             if not isinstance(item, str):
                 continue
