@@ -58,6 +58,32 @@ Precision@6 and judged coverage are both **0.6389**. Newest/Popular intentionall
 sort by their requested metric rather than relevance; their low relevance
 metrics are recorded, not treated as implementation failures.
 
+## Transcript and summary search
+
+MongoDB `overview` (`summary`, `transcript`) is joined to each video by `tweet_id`
+and appended to the annotation text, so the same dense and BM25 vectors cover both.
+E5 truncates input at 512 tokens, so annotation and summary come first. Bracketed
+transcript notes (`[Müzik]`) and punctuation-only transcripts are ignored. Videos
+without an overview keep their text and are not re-embedded. Similar videos and
+annotation suggestions also search this index; the similar-video query text and the
+MongoDB keyword fallback remain annotation-only. Inserts, updates and deletes in
+`overview` are indexed through the change stream.
+
+The service's MongoDB user needs read access to `overview`, which needs an index
+on `tweet_id`. To test in dev, copy overviews for the existing dev videos only
+(this keeps the evaluation catalog unchanged):
+
+```powershell
+python -m app.dev_snapshot overviews --yes
+```
+
+No new collection or alias switch is needed. Existing overview rows produce no
+change events, so after deployment the writer indexes them at its next periodic
+full reconcile (`QDRANT_FULL_RECONCILE_INTERVAL_SECONDS`, 24 hours by default).
+To do it immediately, pause the service writer and run
+`python -m app.qdrant_admin reconcile` (`--confirm-prod` for prod), then check
+`with_overview` in the result. To roll back, deploy the previous code and reconcile.
+
 ## Public search filters
 
 Service #24 adds optional `filters` to `POST /api/videos`:
